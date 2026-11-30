@@ -169,7 +169,6 @@ const getLocalDateKey = (dateInput = new Date(), timeZone = getDeviceTimeZone())
 };
 
 const normalizeTermKey = (term = '') => term.toLowerCase().trim();
-
 const stripRegionLabel = (term = '') => term.replace(/\s*\([^)]*\)/g, '').trim();
 
 const readJsonStorage = (key, fallback) => {
@@ -184,9 +183,7 @@ const readJsonStorage = (key, fallback) => {
 const writeJsonStorage = (key, value) => {
   try {
     localStorage.setItem(key, JSON.stringify(value));
-  } catch (_) {
-    // Ignore storage quota errors
-  }
+  } catch (_) {}
 };
 
 const maskTermInSentence = (sentence = '', term = '') => {
@@ -219,7 +216,8 @@ const evaluateSentenceDraft = (draft, item) => {
   const cleanTerm = stripRegionLabel(item.term).toLowerCase();
   const rootPrefix = cleanTerm.length > 5 ? cleanTerm.slice(0, cleanTerm.length - 2) : cleanTerm;
   const lowerDraft = trimmed.toLowerCase();
-  const includesTerm = lowerDraft.includes(cleanTerm) || (rootPrefix.length >= 4 && lowerDraft.includes(rootPrefix));
+  const includesTerm =
+    lowerDraft.includes(cleanTerm) || (rootPrefix.length >= 4 && lowerDraft.includes(rootPrefix));
   const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
 
   if (!includesTerm) {
@@ -243,22 +241,19 @@ const evaluateSentenceDraft = (draft, item) => {
 export default function App() {
   const [dailyData, setDailyData] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [activeTab, setActiveTab] = useState('briefing'); // 'briefing' | 'test' | 'fieldkit'
+  const [activeTab, setActiveTab] = useState('briefing');
   const [isLoading, setIsLoading] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState(null);
   const [activeTimeZone, setActiveTimeZone] = useState(getDeviceTimeZone);
 
-  // Field Kit & Spaced Repetition State
   const [bookmarks, setBookmarks] = useState(() => readJsonStorage(STORAGE_KEYS.BOOKMARKS, []));
   const [srsMap, setSrsMap] = useState(() => readJsonStorage(STORAGE_KEYS.SRS, {}));
 
-  // "Say It Out Loud" Active Usage State
   const [practiceDraft, setPracticeDraft] = useState('');
   const [practiceFeedback, setPracticeFeedback] = useState(null);
   const [isListening, setIsListening] = useState(false);
 
-  // Testing Mode State
   const [testQuestions, setTestQuestions] = useState([]);
   const [testIndex, setTestIndex] = useState(0);
   const [selectedOption, setSelectedOption] = useState(null);
@@ -267,13 +262,12 @@ export default function App() {
   const [testScore, setTestScore] = useState(0);
   const [testCompleted, setTestCompleted] = useState(false);
 
-  // PWA Install Prompt State
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [isStandalone, setIsStandalone] = useState(false);
   const [installNotice, setInstallNotice] = useState(null);
 
   const generationLockRef = useRef(false);
-  const initialAutoCheckDoneRef = useRef(false);
+  const autoAttemptedDateRef = useRef(null);
   const touchStartRef = useRef(null);
   const touchEndRef = useRef(null);
   const minSwipeDistance = 50;
@@ -326,7 +320,7 @@ export default function App() {
       setElapsedSeconds(0);
       return;
     }
-    const timer = setInterval(() => setElapsedSeconds(s => s + 1), 1000);
+    const timer = setInterval(() => setElapsedSeconds((s) => s + 1), 1000);
     return () => clearInterval(timer);
   }, [isLoading]);
 
@@ -363,7 +357,7 @@ export default function App() {
     }
     try {
       const q = query(collection(db, 'vocabHistory'), orderBy('timestamp', 'desc'), limit(260));
-      const querySnapshot = await withTimeout(getDocs(q), 6000, 'Firestore timeout');
+      const querySnapshot = await withTimeout(getDocs(q), 6000, 'Database read timed out.');
 
       const seen = new Set();
       const cleanedHistory = [];
@@ -388,31 +382,31 @@ export default function App() {
   };
 
   const initLoad = async (tz) => {
-    const { items, dbOk } = await loadHistory(tz);
-    if (initialAutoCheckDoneRef.current || !dbOk) return;
-    initialAutoCheckDoneRef.current = true;
-
+    const { items } = await loadHistory(tz);
     const todayKey = getLocalDateKey(new Date(), tz);
     const todaysCount = items.filter(
-      item => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === todayKey
+      (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === todayKey
     ).length;
 
-    if (todaysCount < 8) {
+    // Automatically generate today's 8 cards on first open each day if fewer than 8 exist yet
+    if (todaysCount < 8 && autoAttemptedDateRef.current !== todayKey) {
+      autoAttemptedDateRef.current = todayKey;
       await generateNewBriefing(items, tz);
     }
   };
 
   const todayKey = getLocalDateKey(new Date(), activeTimeZone);
   const todaysSavedCards = dailyData.filter(
-    item => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, activeTimeZone) === todayKey
+    (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, activeTimeZone) === todayKey
   );
   const hasTodaysBriefing = todaysSavedCards.length >= 8;
 
   const generateNewBriefing = async (existingItemsOverride = null, tzOverride = null) => {
     const tz = tzOverride || activeTimeZone;
     const baseItems = Array.isArray(existingItemsOverride) ? existingItemsOverride : dailyData;
+    const currentTodayKey = getLocalDateKey(new Date(), tz);
     const currentTodayCount = baseItems.filter(
-      item => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === getLocalDateKey(new Date(), tz)
+      (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === currentTodayKey
     ).length;
 
     if (generationLockRef.current || currentTodayCount >= 8) return;
@@ -420,65 +414,34 @@ export default function App() {
     setIsLoading(true);
     setError(null);
 
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 35000);
+
     try {
-      const res = await fetch(`/api/daily-briefing?tz=${encodeURIComponent(tz)}`);
-      if (res.ok) {
-        await loadHistory(tz);
-        setCurrentIndex(0);
-        return;
-      }
-
-      const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-      if (!apiKey) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || `Server error (${res.status})`);
-      }
-
-      const existingRealItems = baseItems.filter(item => !item.isStarter);
-      const existingTerms = existingRealItems.slice(0, 120).map(item => item.term).join(', ');
-      const prompt = `Generate a JSON array of 8 items: 5 executive English words (Barack Obama / Shashi Tharoor / Big 4 partner caliber) and 3 North American slangs (1 US corporate/social, 1 Texas labeled "(Texas)", 1 Canadian labeled "(Canadian)"). Do NOT repeat: ${existingTerms}.
-Include origin (etymology/history), registerNote (tone & landmines), and nuanceContrast (comparison with a close synonym).
-Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"string","origin":"string","registerNote":"string","nuanceContrast":"string","personalExample":"string","professionalExample":"string"}]`;
-
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey.trim()}`;
-      const gRes = await fetch(geminiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.85,
-            thinkingConfig: { thinkingLevel: 'low' }
-          }
-        })
+      const res = await fetch(`/api/daily-briefing?tz=${encodeURIComponent(tz)}`, {
+        signal: controller.signal
       });
+      const data = await res.json().catch(() => ({}));
 
-      if (!gRes.ok) {
-        const errData = await gRes.json().catch(() => ({}));
-        throw new Error(`Gemini API (${gRes.status}): ${errData?.error?.message || gRes.statusText}`);
+      if (!res.ok) {
+        throw new Error(data.error || `Server returned ${res.status}`);
       }
 
-      const gData = await gRes.json();
-      const rawText = gData?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const match = rawText.match(/\[\s*\{.*\}\s*\]/s);
-      const parsed = JSON.parse(match ? match[0] : rawText);
-      const timestamp = new Date().toISOString();
-      const stamped = parsed.slice(0, 8).map(item => ({ ...item, timestamp }));
-
-      setDailyData([...stamped, ...existingRealItems].slice(0, 240));
+      await loadHistory(tz);
       setCurrentIndex(0);
-      Promise.allSettled(stamped.map(item => addDoc(collection(db, 'vocabHistory'), item)));
     } catch (err) {
-      console.error(err);
-      setError(err.message || 'Failed to generate new briefing.');
+      if (err.name === 'AbortError') {
+        setError('Generation took over 35s and timed out. Check your connection and try again.');
+      } else {
+        setError(err.message || 'Failed to generate new briefing.');
+      }
     } finally {
+      clearTimeout(abortTimer);
       setIsLoading(false);
       generationLockRef.current = false;
     }
   };
 
-  // Deduplicated pool across archive + starter deck for rich distractors and reviews
   const termPool = useMemo(() => {
     const map = new Map();
     [...dailyData, ...STARTER_DECK].forEach((item) => {
@@ -562,7 +525,10 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
           category: 'Complete the Sentence',
           prompt: maskTermInSentence(sourceSentence, target.term),
           options,
-          acceptedAnswers: [target.term.toLowerCase().trim(), stripRegionLabel(target.term).toLowerCase().trim()],
+          acceptedAnswers: [
+            target.term.toLowerCase().trim(),
+            stripRegionLabel(target.term).toLowerCase().trim()
+          ],
           answerDisplay: target.term
         };
       }
@@ -718,7 +684,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
   return (
     <div className="min-h-screen flex flex-col justify-between p-4 md:py-5 md:px-6 max-w-md mx-auto">
       <div>
-        {/* Top Header */}
         <header className="mb-3 flex justify-between items-center gap-2">
           <div>
             <h1 className="text-2xl md:text-3xl font-bold text-amber-500 leading-tight">Daily Briefing</h1>
@@ -773,7 +738,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
           </div>
         </header>
 
-        {/* Mode Switcher: Briefing | Mixed Test | Field Kit */}
         <nav className="mb-3 grid grid-cols-3 gap-1.5 bg-gray-900 border border-gray-800 p-1 rounded-xl">
           <button
             onClick={() => setActiveTab('briefing')}
@@ -828,7 +792,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
         )}
       </div>
 
-      {/* TAB 1: DAILY BRIEFING FLASHCARDS */}
       {activeTab === 'briefing' && (
         <>
           <div className="mb-3 bg-gray-900/90 border border-gray-800 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
@@ -999,7 +962,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
                     </div>
                   )}
 
-                  {/* Say It Out Loud / Active Usage Lab */}
                   <div className="bg-gray-800/40 p-3.5 rounded-xl border border-gray-800">
                     <div className="flex items-center justify-between mb-2">
                       <h3 className="text-[11px] font-semibold text-amber-400 uppercase tracking-wider">
@@ -1093,7 +1055,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
         </>
       )}
 
-      {/* TAB 2: MIXED TESTING MODE (MULTIPLE CHOICE + TYPED/SPOKEN) */}
       {activeTab === 'test' && (
         <div className="flex-1 flex flex-col bg-gray-900 border border-gray-800 rounded-2xl p-5 shadow-2xl min-h-[460px] justify-between">
           {testCompleted ? (
@@ -1223,7 +1184,6 @@ Schema: [{"type":"word","term":"string","pronunciation":"string","meaning":"stri
         </div>
       )}
 
-      {/* TAB 3: FIELD KIT BOOKMARKS */}
       {activeTab === 'fieldkit' && (
         <div className="flex-1 bg-gray-900 border border-gray-800 rounded-2xl p-5 shadow-2xl min-h-[460px] overflow-y-auto">
           <div className="flex items-center justify-between mb-4">

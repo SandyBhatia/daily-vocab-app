@@ -33,11 +33,25 @@ const getHourInTimeZone = (dateInput = new Date(), timeZone = 'America/Chicago')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function generateWithGemini(apiKey, prompt) {
-  // Full-quality cascade: primary fast model -> full Pro model on 503 demand spikes
   const attempts = [
     { model: 'gemini-3.8-flash', useLowThinking: true },
-    { model: 'gemini-3.8-flash', useLowThinking: true },
+    { model: 'gemini-3.8-flash', useLowThinking: false },
     { model: 'gemini-3.8-pro', useLowThinking: true }
   ];
 
@@ -45,43 +59,50 @@ async function generateWithGemini(apiKey, prompt) {
 
   for (let i = 0; i < attempts.length; i++) {
     const { model, useLowThinking } = attempts[i];
-    if (i > 0) await sleep(1500 * i);
+    if (i > 0) await sleep(1200 * i);
 
     const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
     const send = (withThinking) =>
-      fetch(geminiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.85,
-            ...(withThinking ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
-          }
-        })
-      });
+      fetchWithTimeout(
+        geminiUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.85,
+              ...(withThinking ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
+            }
+          })
+        },
+        25000
+      );
 
-    let res = await send(useLowThinking);
-    if (res.status === 400 && useLowThinking) {
-      res = await send(false);
-    }
+    try {
+      let res = await send(useLowThinking);
+      if (res.status === 400 && useLowThinking) {
+        res = await send(false);
+      }
 
-    if (res.ok) {
-      return res.json();
-    }
+      if (res.ok) {
+        return res.json();
+      }
 
-    const errData = await res.json().catch(() => ({}));
-    lastError = new Error(`Gemini API (${res.status}): ${errData?.error?.message || res.statusText}`);
+      const errData = await res.json().catch(() => ({}));
+      lastError = new Error(`Gemini API (${res.status}): ${errData?.error?.message || res.statusText}`);
 
-    // Retry/failover on transient overload (503/429/500) or retired model ID (404)
-    if (![429, 500, 502, 503, 504, 404].includes(res.status)) {
-      throw lastError;
+      if (![429, 500, 502, 503, 504, 404].includes(res.status)) {
+        throw lastError;
+      }
+    } catch (err) {
+      lastError = err;
     }
   }
 
-  throw lastError || new Error('Gemini API is temporarily busy. Please try again in a moment.');
+  throw lastError || new Error('Gemini API is temporarily busy. Please try again.');
 }
 
 export default async function handler(req, res) {
@@ -89,25 +110,25 @@ export default async function handler(req, res) {
   const projectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
 
   if (!apiKey || !projectId) {
-    return res.status(500).json({ error: 'Missing GEMINI_API_KEY or FIREBASE_PROJECT_ID in Vercel.' });
+    return res.status(500).json({
+      error: 'Missing GEMINI_API_KEY or FIREBASE_PROJECT_ID in Vercel environment variables.'
+    });
   }
 
   const docsRoot = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
   const firestoreBase = `${docsRoot}/vocabHistory`;
 
   try {
-    // 1. Determine active time zone: explicit query param -> synced user device TZ -> Dallas fallback
     let activeTimeZone = (req.query?.tz || '').trim();
     if (!activeTimeZone) {
-      const configRes = await fetch(`${docsRoot}/appSettings/userConfig`);
-      if (configRes.ok) {
+      const configRes = await fetchWithTimeout(`${docsRoot}/appSettings/userConfig`, {}, 8000).catch(() => null);
+      if (configRes && configRes.ok) {
         const configJson = await configRes.json();
         activeTimeZone = configJson?.fields?.timeZone?.stringValue || '';
       }
     }
     if (!activeTimeZone) activeTimeZone = 'America/Chicago';
 
-    // 2. If triggered by an hourly cron (?cron=true), only execute during the 12:00 AM hour in activeTimeZone
     const isHourlyCron = req.query?.cron === 'true';
     const localHour = getHourInTimeZone(new Date(), activeTimeZone);
     if (isHourlyCron && localHour !== 0) {
@@ -120,16 +141,15 @@ export default async function handler(req, res) {
 
     const todayLocalKey = getDateKeyInTimeZone(new Date(), activeTimeZone);
 
-    // 3. Fetch recent history to enforce 1x/day limit & 30-day deduplication
-    const listRes = await fetch(`${firestoreBase}?pageSize=150&orderBy=timestamp%20desc`);
+    const listRes = await fetchWithTimeout(`${firestoreBase}?pageSize=150&orderBy=timestamp%20desc`, {}, 10000);
     const listJson = listRes.ok ? await listRes.json() : { documents: [] };
-    const existingDocs = (listJson.documents || []).map(doc => ({
+    const existingDocs = (listJson.documents || []).map((doc) => ({
       term: doc.fields?.term?.stringValue || '',
       timestamp: doc.fields?.timestamp?.stringValue || ''
     }));
 
     const todaysCount = existingDocs.filter(
-      item => item.timestamp && getDateKeyInTimeZone(item.timestamp, activeTimeZone) === todayLocalKey
+      (item) => item.timestamp && getDateKeyInTimeZone(item.timestamp, activeTimeZone) === todayLocalKey
     ).length;
 
     if (todaysCount >= 8) {
@@ -142,10 +162,9 @@ export default async function handler(req, res) {
     }
 
     const cardsNeeded = 8 - todaysCount;
-
-    // 4. Generate cards with automatic 503 retry & Pro failover
-    const existingTerms = existingDocs.slice(0, 120).map(d => d.term).filter(Boolean).join(', ');
-    const bannedCliches = 'ubiquitous, perspicacious, sycophant, mellifluous, inexorable, paradigm, synergy, plethora, quintessential, dichotomy';
+    const existingTerms = existingDocs.slice(0, 120).map((d) => d.term).filter(Boolean).join(', ');
+    const bannedCliches =
+      'ubiquitous, perspicacious, sycophant, mellifluous, inexorable, paradigm, synergy, plethora, quintessential, dichotomy';
     const exclusionRule = `Never use basic GRE clichés (${bannedCliches}) or any previously generated terms: ${existingTerms}.`;
 
     const prompt = `You are a vocabulary curator for a traveling senior advisor / Big 4 consultant who moves across the US and Canada and socializes with local friends.
@@ -155,11 +174,14 @@ Generate a JSON array of exactly ${cardsNeeded} items:
 
 Requirements:
 - Meaning: Nuanced, clear definition including subtle connotation or register.
+- Origin: Etymology or historical/cultural origin.
+- RegisterNote: Tone guidance and pitfalls/landmines in professional vs. casual settings.
+- NuanceContrast: Brief distinction from a close synonym.
 - Examples: Realistic, natural, multi-clause dialogue showing how an articulate leader or local friend actually uses the term in conversation.
 - ${exclusionRule}
 
 Return ONLY a valid JSON array matching this exact schema:
-[{"type":"word","term":"string","pronunciation":"string","meaning":"string","personalExample":"string","professionalExample":"string"}]`;
+[{"type":"word","term":"string","pronunciation":"string","meaning":"string","origin":"string","registerNote":"string","nuanceContrast":"string","personalExample":"string","professionalExample":"string"}]`;
 
     const geminiJson = await generateWithGemini(apiKey, prompt);
     const rawText = geminiJson?.candidates?.[0]?.content?.parts?.[0]?.text || '';
@@ -167,8 +189,7 @@ Return ONLY a valid JSON array matching this exact schema:
     const cleaned = match ? match[0] : rawText.trim().replace(/```json/gi, '').replace(/```/g, '');
     const parsedItems = JSON.parse(cleaned);
 
-    // 5. Deduplicate and write to Firestore
-    const seen = new Set(existingDocs.map(d => d.term.toLowerCase().trim()));
+    const seen = new Set(existingDocs.map((d) => d.term.toLowerCase().trim()));
     const timestamp = new Date().toISOString();
     const itemsToSave = [];
 
@@ -182,22 +203,29 @@ Return ONLY a valid JSON array matching this exact schema:
     }
 
     await Promise.all(
-      itemsToSave.map(item =>
-        fetch(firestoreBase, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fields: {
-              type: { stringValue: String(item.type || 'word') },
-              term: { stringValue: String(item.term) },
-              pronunciation: { stringValue: String(item.pronunciation || '') },
-              meaning: { stringValue: String(item.meaning) },
-              personalExample: { stringValue: String(item.personalExample || '') },
-              professionalExample: { stringValue: String(item.professionalExample || '') },
-              timestamp: { stringValue: item.timestamp }
-            }
-          })
-        })
+      itemsToSave.map((item) =>
+        fetchWithTimeout(
+          firestoreBase,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fields: {
+                type: { stringValue: String(item.type || 'word') },
+                term: { stringValue: String(item.term) },
+                pronunciation: { stringValue: String(item.pronunciation || '') },
+                meaning: { stringValue: String(item.meaning) },
+                origin: { stringValue: String(item.origin || '') },
+                registerNote: { stringValue: String(item.registerNote || '') },
+                nuanceContrast: { stringValue: String(item.nuanceContrast || '') },
+                personalExample: { stringValue: String(item.personalExample || '') },
+                professionalExample: { stringValue: String(item.professionalExample || '') },
+                timestamp: { timestampValue: item.timestamp }
+              }
+            })
+          },
+          10000
+        )
       )
     );
 
@@ -208,7 +236,7 @@ Return ONLY a valid JSON array matching this exact schema:
       count: itemsToSave.length
     });
   } catch (err) {
-    console.error('Daily briefing cron error:', err);
+    console.error('Daily briefing error:', err);
     return res.status(500).json({ error: err.message || 'Failed to generate daily briefing.' });
   }
 }

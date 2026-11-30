@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daily-briefing-v1';
+const CACHE_NAME = 'daily-briefing-v2';
 const STATIC_ASSETS = ['/', '/index.html', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
@@ -21,8 +21,11 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
 
-  // Never cache API or Firestore traffic
-  if (url.pathname.startsWith('/api/') || url.hostname.includes('googleapis.com') || url.hostname.includes('firestore')) {
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.hostname.includes('googleapis.com') ||
+    url.hostname.includes('firestore')
+  ) {
     return;
   }
 
