@@ -31,6 +31,8 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
+const START_DATE_KEY = '2026-11-30';
+
 const STORAGE_KEYS = {
   BOOKMARKS: 'db_field_kit_bookmarks_v1',
   SRS: 'db_srs_progress_v1'
@@ -352,8 +354,8 @@ export default function App() {
 
   const loadHistory = async (tz = activeTimeZone) => {
     if (!firebaseConfig.projectId) {
-      setDailyData(STARTER_DECK);
-      return { items: STARTER_DECK, dbOk: false };
+      setDailyData([]);
+      return { items: [], dbOk: false };
     }
     try {
       const q = query(collection(db, 'vocabHistory'), orderBy('timestamp', 'desc'), limit(260));
@@ -363,7 +365,10 @@ export default function App() {
       const cleanedHistory = [];
       querySnapshot.forEach((docSnap) => {
         const data = docSnap.data();
-        const dateKey = data.timestamp ? getLocalDateKey(data.timestamp, tz) : 'starter';
+        if (!data.timestamp) return;
+        const dateKey = getLocalDateKey(data.timestamp, tz);
+        if (dateKey < START_DATE_KEY) return;
+
         const dedupeKey = `${dateKey}_${normalizeTermKey(data.term)}`;
         if (!seen.has(dedupeKey)) {
           seen.add(dedupeKey);
@@ -371,24 +376,25 @@ export default function App() {
         }
       });
 
-      const finalItems = cleanedHistory.length > 0 ? cleanedHistory.slice(0, 240) : STARTER_DECK;
+      const finalItems = cleanedHistory.slice(0, 240);
       setDailyData(finalItems);
       return { items: finalItems, dbOk: true };
     } catch (err) {
       console.error('History load fallback:', err);
-      setDailyData(STARTER_DECK);
-      return { items: STARTER_DECK, dbOk: false };
+      setDailyData([]);
+      return { items: [], dbOk: false };
     }
   };
 
   const initLoad = async (tz) => {
     const { items } = await loadHistory(tz);
     const todayKey = getLocalDateKey(new Date(), tz);
+    if (todayKey < START_DATE_KEY) return;
+
     const todaysCount = items.filter(
       (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === todayKey
     ).length;
 
-    // Automatically generate today's 8 cards on first open each day if fewer than 8 exist yet
     if (todaysCount < 8 && autoAttemptedDateRef.current !== todayKey) {
       autoAttemptedDateRef.current = todayKey;
       await generateNewBriefing(items, tz);
@@ -396,6 +402,7 @@ export default function App() {
   };
 
   const todayKey = getLocalDateKey(new Date(), activeTimeZone);
+  const isBeforeStartDate = todayKey < START_DATE_KEY;
   const todaysSavedCards = dailyData.filter(
     (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, activeTimeZone) === todayKey
   );
@@ -403,8 +410,13 @@ export default function App() {
 
   const generateNewBriefing = async (existingItemsOverride = null, tzOverride = null) => {
     const tz = tzOverride || activeTimeZone;
-    const baseItems = Array.isArray(existingItemsOverride) ? existingItemsOverride : dailyData;
     const currentTodayKey = getLocalDateKey(new Date(), tz);
+    if (currentTodayKey < START_DATE_KEY) {
+      setError('Fresh start begins Monday, November 30, 2026.');
+      return;
+    }
+
+    const baseItems = Array.isArray(existingItemsOverride) ? existingItemsOverride : dailyData;
     const currentTodayCount = baseItems.filter(
       (item) => !item.isStarter && item.timestamp && getLocalDateKey(item.timestamp, tz) === currentTodayKey
     ).length;
@@ -455,11 +467,11 @@ export default function App() {
 
   const dueTermsCount = useMemo(() => {
     const now = Date.now();
-    return termPool.filter((item) => {
+    return dailyData.filter((item) => {
       const entry = srsMap[normalizeTermKey(item.term)];
       return !entry || (entry.dueAt || 0) <= now;
     }).length;
-  }, [termPool, srsMap]);
+  }, [dailyData, srsMap]);
 
   const bookmarkedItems = useMemo(() => {
     const savedSet = new Set(bookmarks);
@@ -495,15 +507,16 @@ export default function App() {
   };
 
   const startMixedTest = () => {
+    const sourceDeck = dailyData.length > 0 ? dailyData : STARTER_DECK;
     const now = Date.now();
     const dueFirst = shuffleArray(
-      termPool.filter((item) => {
+      sourceDeck.filter((item) => {
         const entry = srsMap[normalizeTermKey(item.term)];
         return !entry || (entry.dueAt || 0) <= now;
       })
     );
     const others = shuffleArray(
-      termPool.filter((item) => !dueFirst.some((d) => normalizeTermKey(d.term) === normalizeTermKey(item.term)))
+      sourceDeck.filter((item) => !dueFirst.some((d) => normalizeTermKey(d.term) === normalizeTermKey(item.term)))
     );
 
     const selected = [...dueFirst, ...others].slice(0, 8);
@@ -647,7 +660,7 @@ export default function App() {
   };
 
   const formatDate = (isoString) => {
-    if (!isoString) return 'Sample Deck';
+    if (!isoString) return 'Nov 30, 2026';
     return new Date(isoString).toLocaleDateString('en-US', {
       timeZone: activeTimeZone,
       month: 'short',
@@ -656,8 +669,8 @@ export default function App() {
     });
   };
 
-  const currentItem = dailyData[currentIndex] || STARTER_DECK[0];
-  const currentDateStr = formatDate(currentItem?.timestamp);
+  const currentItem = dailyData[currentIndex] || null;
+  const currentDateStr = currentItem ? formatDate(currentItem.timestamp) : 'Nov 30, 2026';
   const uniqueDates = [...new Set(dailyData.map((item) => formatDate(item.timestamp)))];
   const currentDayIdx = uniqueDates.indexOf(currentDateStr);
   const currentDayItems = dailyData.filter((item) => formatDate(item.timestamp) === currentDateStr);
@@ -706,9 +719,11 @@ export default function App() {
 
             <button
               onClick={() => generateNewBriefing()}
-              disabled={isLoading || hasTodaysBriefing}
+              disabled={isLoading || hasTodaysBriefing || isBeforeStartDate}
               title={
-                hasTodaysBriefing
+                isBeforeStartDate
+                  ? 'Fresh start begins Monday, November 30, 2026.'
+                  : hasTodaysBriefing
                   ? `Today's briefing is ready. Next briefing triggers at 12:00 AM (${activeTimeZone}).`
                   : 'Generate today’s 8-card briefing now'
               }
@@ -794,52 +809,63 @@ export default function App() {
 
       {activeTab === 'briefing' && (
         <>
-          <div className="mb-3 bg-gray-900/90 border border-gray-800 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 flex-1 min-w-0">
-              <Calendar size={14} className="text-amber-500 shrink-0" />
-              <select
-                value={currentDateStr}
-                onChange={(e) => jumpToDate(e.target.value)}
-                aria-label="Select briefing date"
-                className="bg-transparent text-gray-200 text-xs font-medium focus:outline-none cursor-pointer truncate w-full"
-              >
-                {uniqueDates.map((dateStr, idx) => {
-                  const count = dailyData.filter((i) => formatDate(i.timestamp) === dateStr).length;
-                  const label = idx === 0 ? `${dateStr} (Latest • ${count})` : `${dateStr} (${count} cards)`;
-                  return (
-                    <option key={dateStr} value={dateStr} className="bg-gray-900 text-gray-200">
-                      {label}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-
-            {uniqueDates.length > 1 && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => jumpToDate(uniqueDates[currentDayIdx + 1])}
-                  disabled={currentDayIdx >= uniqueDates.length - 1}
-                  className="px-2 py-1 text-[11px] rounded bg-gray-800 text-gray-300 hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
+          {uniqueDates.length > 0 && (
+            <div className="mb-3 bg-gray-900/90 border border-gray-800 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <Calendar size={14} className="text-amber-500 shrink-0" />
+                <select
+                  value={currentDateStr}
+                  onChange={(e) => jumpToDate(e.target.value)}
+                  aria-label="Select briefing date"
+                  className="bg-transparent text-gray-200 text-xs font-medium focus:outline-none cursor-pointer truncate w-full"
                 >
-                  Prev Day
-                </button>
-                <button
-                  onClick={() => jumpToDate(uniqueDates[currentDayIdx - 1])}
-                  disabled={currentDayIdx <= 0}
-                  className="px-2 py-1 text-[11px] rounded bg-gray-800 text-gray-300 hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                >
-                  Next Day
-                </button>
+                  {uniqueDates.map((dateStr, idx) => {
+                    const count = dailyData.filter((i) => formatDate(i.timestamp) === dateStr).length;
+                    const label = idx === 0 ? `${dateStr} (Latest • ${count})` : `${dateStr} (${count} cards)`;
+                    return (
+                      <option key={dateStr} value={dateStr} className="bg-gray-900 text-gray-200">
+                        {label}
+                      </option>
+                    );
+                  })}
+                </select>
               </div>
-            )}
-          </div>
+
+              {uniqueDates.length > 1 && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => jumpToDate(uniqueDates[currentDayIdx + 1])}
+                    disabled={currentDayIdx >= uniqueDates.length - 1}
+                    className="px-2 py-1 text-[11px] rounded bg-gray-800 text-gray-300 hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    Prev Day
+                  </button>
+                  <button
+                    onClick={() => jumpToDate(uniqueDates[currentDayIdx - 1])}
+                    disabled={currentDayIdx <= 0}
+                    className="px-2 py-1 text-[11px] rounded bg-gray-800 text-gray-300 hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    Next Day
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {isLoading ? (
             <div className="flex-1 flex flex-col items-center justify-center bg-gray-900 border border-gray-800 rounded-2xl min-h-[420px]">
               <Loader2 size={44} className="text-amber-500 animate-spin mb-4" />
               <p className="text-gray-400 animate-pulse text-sm">
                 Curating today&apos;s executive briefing ({elapsedSeconds}s)...
+              </p>
+            </div>
+          ) : !currentItem ? (
+            <div className="flex-1 flex flex-col items-center justify-center bg-gray-900 border border-gray-800 rounded-2xl p-6 text-center min-h-[420px]">
+              <Calendar size={36} className="text-amber-500 mb-3" />
+              <h2 className="text-xl font-bold text-white mb-1">Fresh Start Scheduled</h2>
+              <p className="text-sm text-gray-400 max-w-xs">
+                History is cleared and your first daily briefing of 5 executive words and 3 North American slangs begins{' '}
+                <span className="text-amber-400 font-semibold">Monday, November 30, 2026</span> at 12:00 AM ({shortTzName}).
               </p>
             </div>
           ) : (

@@ -1,3 +1,5 @@
+const START_DATE_KEY = '2026-11-30';
+
 const getDateKeyInTimeZone = (dateInput = new Date(), timeZone = 'America/Chicago') => {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   try {
@@ -129,6 +131,16 @@ export default async function handler(req, res) {
     }
     if (!activeTimeZone) activeTimeZone = 'America/Chicago';
 
+    const todayLocalKey = getDateKeyInTimeZone(new Date(), activeTimeZone);
+    if (todayLocalKey < START_DATE_KEY) {
+      return res.status(200).json({
+        status: 'scheduled_for_start_date',
+        startDate: START_DATE_KEY,
+        currentDate: todayLocalKey,
+        timeZone: activeTimeZone
+      });
+    }
+
     const isHourlyCron = req.query?.cron === 'true';
     const localHour = getHourInTimeZone(new Date(), activeTimeZone);
     if (isHourlyCron && localHour !== 0) {
@@ -138,8 +150,6 @@ export default async function handler(req, res) {
         localHour
       });
     }
-
-    const todayLocalKey = getDateKeyInTimeZone(new Date(), activeTimeZone);
 
     const listRes = await fetchWithTimeout(`${firestoreBase}?pageSize=150&orderBy=timestamp%20desc`, {}, 10000);
     const listJson = listRes.ok ? await listRes.json() : { documents: [] };
