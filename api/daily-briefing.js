@@ -51,11 +51,12 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
 }
 
 async function generateWithGemini(apiKey, prompt) {
-  const attempts = [
-    { model: 'gemini-3.8-flash', useLowThinking: true },
-    { model: 'gemini-3.8-flash', useLowThinking: false },
-    { model: 'gemini-3.8-pro', useLowThinking: true }
-  ];
+      const attempts = [
+      { model: 'gemini-3.8-flash', useLowThinking: true },
+      { model: 'gemini-3.8-flash', useLowThinking: false },
+      { model: 'gemini-3.6-flash', useLowThinking: false },
+      { model: 'gemini-3.5-flash-lite', useLowThinking: false }
+    ];
 
   let lastError = null;
 
