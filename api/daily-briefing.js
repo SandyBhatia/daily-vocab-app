@@ -53,28 +53,21 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 25000) {
 async function generateWithGemini(apiKey, prompt) {
   const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`;
 
-  const send = (withThinking) =>
-    fetchWithTimeout(
-      geminiUrl,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.85,
-            ...(withThinking ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
-          }
-        })
-      },
-      15000
-    );
-
-  let res = await send(true);
-  if (res.status === 400) {
-    res = await send(false);
-  }
+  const res = await fetchWithTimeout(
+    geminiUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.85
+        }
+      })
+    },
+    25000
+  );
 
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
