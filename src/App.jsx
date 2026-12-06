@@ -426,8 +426,8 @@ export default function App() {
     setIsLoading(true);
     setError(null);
 
-    const controller = new AbortController();
-    const abortTimer = setTimeout(() => controller.abort(), 35000);
+    const controller = new AbortController(); 
+    const abortTimer = setTimeout(() => controller.abort(), 18000);
 
     try {
       const res = await fetch(`/api/daily-briefing?tz=${encodeURIComponent(tz)}`, {
