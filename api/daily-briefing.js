@@ -49,32 +49,62 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
 }
 
 async function generateWithGemini(apiKey, prompt) {
-  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`;
+  const attempts = [
+    { model: 'gemini-3.8-flash', useLowThinking: true },
+    { model: 'gemini-3.8-flash', useLowThinking: false },
+    { model: 'gemini-3.5-flash-lite', useLowThinking: false },
+    { model: 'gemini-4-hydrogen', useLowThinking: false }
+  ];
 
-  const res = await fetchWithTimeout(
-    geminiUrl,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.85
-        }
-      })
-    },
-    12000
-  );
+  let lastError = null;
 
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(`Gemini API (${res.status}): ${errData?.error?.message || res.statusText}`);
+  for (let i = 0; i < attempts.length; i++) {
+    const { model, useLowThinking } = attempts[i];
+    if (i > 0) await sleep(1500 * i);
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+    const send = (withThinking) =>
+      fetchWithTimeout(
+        geminiUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.85,
+              ...(withThinking ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
+            }
+          })
+        },
+        20000
+      );
+
+    try {
+      let res = await send(useLowThinking);
+      if (res.status === 400 && useLowThinking) {
+        res = await send(false);
+      }
+
+      if (res.ok) {
+        return res.json();
+      }
+
+      const errData = await res.json().catch(() => ({}));
+      lastError = new Error(`Gemini API (${res.status}): ${errData?.error?.message || res.statusText}`);
+
+      if (![429, 500, 502, 503, 504].includes(res.status)) {
+        throw lastError;
+      }
+    } catch (err) {
+      lastError = err;
+    }
   }
 
-  return res.json();
+  throw lastError || new Error('Gemini API is temporarily busy. Please try again.');
 }
-
 export default async function handler(req, res) {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '').trim();
   const projectId = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
