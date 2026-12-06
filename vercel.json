@@ -5,12 +5,10 @@
       "maxDuration": 60
     }
   },
-  {
-    "crons": [
-      {
-        "path": "/api/daily-briefing?cron=true",
-        "schedule": "0 * * * *"
-      }
-    ]
-  }
+  "crons": [
+    {
+      "path": "/api/daily-briefing",
+      "schedule": "0 * * * *"
+    }
+  ]
 }
